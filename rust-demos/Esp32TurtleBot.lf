@@ -1,0 +1,275 @@
+/**
+ * "turtle bot" on an ESP32 DevKit.
+ *
+ * - Two DC motors through an L298N H-bridge (PWM on ENA/ENB, direction on IN1..IN4).
+ * - Two single-channel optical wheel encoders, counted in hardware by the PCNT peripheral.
+ * - A PI speed controller per wheel, driven by a short scripted mission.
+ *
+ * Wiring (change the pin functions in the preamble to rewire):
+ *   ENA = GPIO25, IN1 = GPIO26, IN2 = GPIO27     (left motor)
+ *   ENB = GPIO14, IN3 = GPIO32, IN4 = GPIO33     (right motor)
+ *   left encoder = GPIO34, right encoder = GPIO35 (input-only pins)
+ * Tie the L298N ground to the ESP32 ground.
+ *
+ * Needs the `esp` Rust toolchain (install it with `espup`) and `espflash`.
+ * Build with `lfc Esp32TurtleBot.lf`, then flash from the generated project with `cargo run`.
+ */
+target Rust {
+  platform: {
+    board: "esp32"
+  },
+  edition: "2024",
+  keepalive: true
+}
+
+// Global preamble: Allows for all reactors to own pins and constants
+preamble {=
+  pub use esp_hal::gpio::{DriveMode, Level, Output, OutputConfig};
+  pub use esp_hal::ledc::channel::{self as ledc_channel, ChannelIFace};
+  pub use esp_hal::ledc::timer::{self as ledc_timer, TimerIFace};
+  pub use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed};
+  pub use esp_hal::pcnt::{channel::EdgeMode, unit::Unit, Pcnt};
+  pub use esp_hal::peripherals;
+  pub use esp_hal::time::Rate;
+
+  /// Period of the encoder sampling / control loop.
+  pub const CONTROL_PERIOD_MS: u64 = 20;
+  /// PWM frequency on ENA/ENB.
+  pub const PWM_FREQ_KHZ: u32 = 1;
+  /// PI gains, in duty (0..1) per encoder tick per period.
+  pub const KP: f32 = 0.04;
+  pub const KI: f32 = 0.01;
+  /// Duties below this magnitude brake the motor instead of driving it.
+  pub const DUTY_DEADBAND: f32 = 0.05;
+
+  /// HUSTON script: (left target, right target, duration in ms).
+  /// Targets are in encoder ticks per control period; the sign is the direction.
+  pub const HUSTON: &[(i32, i32, u64)] = &[
+    (6, 6, 3000),   // forward
+    (4, -4, 1000),  // turn in place
+    (6, 6, 3000),   // forward
+  ];
+
+  // --- pin map: each function must be called at most once ---
+  pub fn left_pwm_pin() -> peripherals::GPIO25<'static> { unsafe { peripherals::GPIO25::steal() } }
+  pub fn left_in1_pin() -> peripherals::GPIO26<'static> { unsafe { peripherals::GPIO26::steal() } }
+  pub fn left_in2_pin() -> peripherals::GPIO27<'static> { unsafe { peripherals::GPIO27::steal() } }
+  pub fn right_pwm_pin() -> peripherals::GPIO14<'static> { unsafe { peripherals::GPIO14::steal() } }
+  pub fn right_in3_pin() -> peripherals::GPIO32<'static> { unsafe { peripherals::GPIO32::steal() } }
+  pub fn right_in4_pin() -> peripherals::GPIO33<'static> { unsafe { peripherals::GPIO33::steal() } }
+  pub fn left_encoder_pin() -> peripherals::GPIO34<'static> { unsafe { peripherals::GPIO34::steal() } }
+  pub fn right_encoder_pin() -> peripherals::GPIO35<'static> { unsafe { peripherals::GPIO35::steal() } }
+  pub fn ledc_peripheral() -> peripherals::LEDC<'static> { unsafe { peripherals::LEDC::steal() } }
+  pub fn pcnt_peripheral() -> peripherals::PCNT<'static> { unsafe { peripherals::PCNT::steal() } }
+
+  /// `f32::abs`yy
+  pub fn fabs(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+=}
+
+/** Counts encoder pulses in hardware and reports ticks per period. */
+reactor WheelEncoders(period: time = 20 ms) {
+  output left: i32
+  output right: i32
+
+  state left_unit: {= Option<Unit<'static, 0>> =} = {= None =}
+  state right_unit: {= Option<Unit<'static, 1>> =} = {= None =}
+
+  timer t(0, period)
+
+  reaction(startup) {=
+    let pcnt = Pcnt::new(pcnt_peripheral());
+
+    let left = pcnt.unit0;
+    left.channel0.set_edge_signal(left_encoder_pin());
+    left.channel0.set_input_mode(EdgeMode::Hold, EdgeMode::Increment);
+    left.set_filter(Some(1023)).unwrap();
+    left.clear();
+    left.resume();
+
+    let right = pcnt.unit1;
+    right.channel0.set_edge_signal(right_encoder_pin());
+    right.channel0.set_input_mode(EdgeMode::Hold, EdgeMode::Increment);
+    right.set_filter(Some(1023)).unwrap();
+    right.clear();
+    right.resume();
+
+    self.left_unit = Some(left);
+    self.right_unit = Some(right);
+  =}
+
+  reaction(t) -> left, right {=
+    if let (Some(l), Some(r)) = (self.left_unit.as_ref(), self.right_unit.as_ref()) {
+      let lv = l.value() as i32;
+      l.clear();
+      let rv = r.value() as i32;
+      r.clear();
+      ctx.set(left, lv);
+      ctx.set(right, rv);
+    }
+  =}
+}
+
+/**
+ * PI speed control for both wheels. 
+ */
+reactor SpeedController {
+  input target_left: i32
+  input target_right: i32
+  input measured_left: i32
+  input measured_right: i32
+  output duty_left: f32
+  output duty_right: f32
+
+  state targets: {= [i32; 2] =} = {= [0, 0] =}
+  state integral: {= [f32; 2] =} = {= [0.0, 0.0] =}
+
+  reaction(target_left, target_right) {=
+    if let Some(t) = ctx.get(target_left) { self.targets[0] = t; }
+    if let Some(t) = ctx.get(target_right) { self.targets[1] = t; }
+  =}
+
+  reaction(measured_left, measured_right) -> duty_left, duty_right {=
+    let measured = [
+      ctx.get(measured_left).unwrap_or(0),
+      ctx.get(measured_right).unwrap_or(0),
+    ];
+    let mut duty = [0.0f32; 2];
+    for i in 0..2 {
+      let target = self.targets[i];
+      if target == 0 {
+        self.integral[i] = 0.0;
+        continue;
+      }
+      let error = (target.unsigned_abs() as f32) - (measured[i] as f32);
+      // Clamp the integral term on its own so it can't wind up.
+      self.integral[i] = (self.integral[i] + KI * error).clamp(0.0, 1.0);
+      let magnitude = (KP * error + self.integral[i]).clamp(0.0, 1.0);
+      duty[i] = if target > 0 { magnitude } else { -magnitude };
+    }
+    ctx.set(duty_left, duty[0]);
+    ctx.set(duty_right, duty[1]);
+  =}
+}
+
+/** Drives the L298N: PWM duty on ENA/ENB, direction on IN1..IN4. */
+reactor Motors {
+  input left: f32
+  input right: f32
+
+  state pwm: {= Option<[ledc_channel::Channel<'static, LowSpeed>; 2]> =} = {= None =}
+  // [IN1, IN2, IN3, IN4]
+  state dir: {= Option<[Output<'static>; 4]> =} = {= None =}
+
+  reaction(startup) {=
+    let mut ledc = Ledc::new(ledc_peripheral());
+    ledc.set_global_slow_clock(LSGlobalClkSource::APBClk);
+
+    // The channels borrow their timer for as long as they live, so the timer must be 'static.
+    let timer = alloc::boxed::Box::leak(alloc::boxed::Box::new(ledc.timer::<LowSpeed>(ledc_timer::Number::Timer0)));
+    timer
+      .configure(ledc_timer::config::Config {
+        duty: ledc_timer::config::Duty::Duty8Bit,
+        clock_source: ledc_timer::LSClockSource::APBClk,
+        frequency: Rate::from_khz(PWM_FREQ_KHZ),
+      })
+      .unwrap();
+    let timer: &'static _ = timer;
+
+    let mut ena = ledc.channel(ledc_channel::Number::Channel0, left_pwm_pin());
+    let mut enb = ledc.channel(ledc_channel::Number::Channel1, right_pwm_pin());
+    for ch in [&mut ena, &mut enb] {
+      ch.configure(ledc_channel::config::Config {
+        timer,
+        duty_pct: 0,
+        drive_mode: DriveMode::PushPull,
+      })
+      .unwrap();
+    }
+    self.pwm = Some([ena, enb]);
+
+    let cfg = OutputConfig::default();
+    self.dir = Some([
+      Output::new(left_in1_pin(), Level::Low, cfg),
+      Output::new(left_in2_pin(), Level::Low, cfg),
+      Output::new(right_in3_pin(), Level::Low, cfg),
+      Output::new(right_in4_pin(), Level::Low, cfg),
+    ]);
+  =}
+
+  reaction(left, right) {=
+    let (Some(pwm), Some(dir)) = (self.pwm.as_ref(), self.dir.as_mut()) else { return };
+    for (i, duty) in [ctx.get(left), ctx.get(right)].into_iter().enumerate() {
+      let Some(duty) = duty else { continue };
+      let (a, b) = dir.split_at_mut(2 * i + 1);
+      let (fwd, rev) = (&mut a[2 * i], &mut b[0]);
+      if fabs(duty) < DUTY_DEADBAND {
+        // brake: both inputs low
+        fwd.set_low();
+        rev.set_low();
+        pwm[i].set_duty(0).unwrap();
+      } else {
+        if duty > 0.0 {
+          rev.set_low();
+          fwd.set_high();
+        } else {
+          fwd.set_low();
+          rev.set_high();
+        }
+        pwm[i].set_duty((fabs(duty) * 100.0) as u8).unwrap();
+      }
+    }
+  =}
+
+  reaction(shutdown) {=
+    if let Some(pwm) = self.pwm.as_ref() {
+      for ch in pwm {
+        ch.set_duty(0).unwrap();
+      }
+    }
+    if let Some(dir) = self.dir.as_mut() {
+      for pin in dir {
+        pin.set_low();
+      }
+    }
+  =}
+}
+
+/** Plays the Huston script, then stops the robot and the program. */
+reactor Huston {
+  output target_left: i32
+  output target_right: i32
+
+  logical action next: usize
+
+  reaction(startup) -> next {=
+    ctx.schedule_with_v(next, Some(0), Asap);
+  =}
+
+  reaction(next) -> target_left, target_right, next {=
+    let step = ctx.get(next).unwrap_or(0);
+    if let Some(&(l, r, ms)) = HUSTON.get(step) {
+      ctx.set(target_left, l);
+      ctx.set(target_right, r);
+      ctx.schedule_with_v(next, Some(step + 1), After(Duration::from_millis(ms)));
+    } else {
+      ctx.set(target_left, 0);
+      ctx.set(target_right, 0);
+      // Leave a few control periods for the motors to receive the zero duty.
+      ctx.request_stop(After(Duration::from_millis(5 * CONTROL_PERIOD_MS)));
+    }
+  =}
+}
+
+main reactor Esp32TurtleBot {
+  Huston = new Huston()
+  encoders = new WheelEncoders(period = 20 ms)
+  ctrl = new SpeedController()
+  motors = new Motors()
+
+  Huston.target_left -> ctrl.target_left
+  Huston.target_right -> ctrl.target_right
+  encoders.left -> ctrl.measured_left
+  encoders.right -> ctrl.measured_right
+  ctrl.duty_left -> motors.left
+  ctrl.duty_right -> motors.right
+}
